@@ -24,6 +24,13 @@ Here's a quick look at the setup process:
 
 [![HASPone first-time setup](https://github.com/HASwitchPlate/HASPone/blob/main/images/HASPone_first_time_setup_YouTube.png?raw=true)](https://youtu.be/zi784hr69QA)
 
+## Run ESPHome on the original HASPone hardware
+
+Both [ESPHome examples](esphome/readme.md) use the stock Nextion component over the original hardware UARTs. They can install a compiled TFT from the plate’s web page or fetch it from a URL.
+
+- [HASPone with MQTT blueprints](esphome/haspone.yaml) keeps the original Home Assistant MQTT identity and topics.
+- [ESPHome-native HASPone](esphome/esphome-native.yaml) uses the original panel and PCB in an ESPHome project through the native API.
+
 ## Have a question?
 
 Come talk to us in [the HASPone discussion forum](https://github.com/HASwitchPlate/HASPone/discussions) or [chat with us on Discord](https://haswitchplate.com/discord).

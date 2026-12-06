@@ -1,96 +1,143 @@
-# Example ESPhome configuration for use with the HASPone hardware
-#
-# NOTE ON UART: The HASPone PCB connects the Nextion to GPIO2 (TX) and GPIO13 (RX).
-# These pins span two different hardware UARTs (UART1 TX-only and UART0-swapped RX),
-# so ESPHome must use SoftwareSerial here. The Arduino firmware works around this by
-# using Serial1 for TX and Serial.swap() for RX independently - a trick ESPHome's
-# Nextion component cannot replicate since it requires a single UART instance.
-#
-# TFT updates over SoftwareSerial may be unreliable at high baud rates. For Nextion
-# firmware flashing, use the Nextion Editor with a USB-TTL adapter directly, or use
-# the Arduino firmware's built-in OTA update mechanism.
-#
-# Logging is sent over the network (API + web_server) rather than USB serial, since
-# UART0 default pins (GPIO1/GPIO3) conflict with the Nextion after boot.
-
 substitutions:
-  device_name: "haspone"
-  friendly_name: "HASPone hardware for ESPhome"
-  project_version: "0.0.2"
+  # Use the original MQTT node name to keep existing Home Assistant blueprints.
+  device_name: haspone
+  friendly_name: HASPone
+  # The plate probes the panel at boot. Use a number here to force a known speed.
+  panel_baud: auto
 
 esphome:
   name: ${device_name}
   friendly_name: ${friendly_name}
-  comment: "http://haswitchplate.com"
-  project:
-    name: "esphome.${device_name}"
-    version: ${project_version}
-  on_boot:
-    then:
-    - switch.turn_on: switch_lcdpower # Power up the Nextion on boot
+  min_version: 2026.11.2
 
 esp8266:
   board: d1_mini
+  early_pin_init: false
+  restore_from_flash: true
 
-# Disable serial logging - UART0 default pins conflict with Nextion,
-# and there's no spare hardware UART for USB output.
-# Logs are available via the web UI (http://<device-ip>) and ESPHome dashboard (API).
-logger:
-  baud_rate: 0
-
-api:
-
-ota:
-  - platform: esphome
+external_components:
+  - source:
+      type: git
+      url: https://github.com/HASwitchPlate/HASPone
+      ref: main
+      path: esphome/components
+    components: [haspone_uart, haspone_tft, haspone_mqtt]
 
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
 
-# Web UI provides device logs, controls, and status at http://<device-ip>
-web_server:
-  port: 80
+api:
+  encryption:
+    key: !secret haspone_api_key
 
-# HASPone switch controls power to the Nextion via a MOSFET on the PCB.
+ota:
+  - platform: esphome
+    encryption:
+
+# The panel uses both hardware UARTs. Logs are available through the network API.
+logger:
+  baud_rate: 0
+
+# Both the ESPHome page and /nextion are available without a web login.
+web_server:
+  version: 3
+  include_internal: false
+
+http_request:
+  id: haspone_download
+  timeout: 8s
+  verify_ssl: false
+
+# UART1 transmits on D4, and swapped UART0 receives on D7.
+haspone_uart:
+  id: haspone_serial
+  baud_rate: ${panel_baud}
+
 switch:
   - platform: gpio
-    id: switch_lcdpower
-    name: "${friendly_name} Nextion Power"
-    pin: D6 #GPIO12
+    id: haspone_panel_power
+    pin: D6
     restore_mode: ALWAYS_ON
-    internal: false
+    internal: true
 
-# UART for Nextion communication.
-# GPIO2 (UART1 HW TX) + GPIO13 (UART0-swapped HW RX) = SoftwareSerial in ESPHome.
-# 115200 is the most reliable baud rate for SoftwareSerial on ESP8266.
-uart:
-  id: uart_nextion
-  tx_pin: D4 #GPIO2
-  rx_pin: D7 #GPIO13
-  baud_rate: 115200
+haspone_tft:
+  id: haspone_update
+  uart_id: haspone_serial
+  http_request_id: haspone_download
+  power_switch: haspone_panel_power
 
-# Nextion display device
 display:
   - platform: nextion
-    id: display_nextion
-    uart_id: uart_nextion
-    on_touch:
-      then:
-        lambda: |-
-          ESP_LOGD("nextion.on_touch", "Nextion touch event detected!");
-          ESP_LOGD("nextion.on_touch", "Page Id: %i", page_id);
-          ESP_LOGD("nextion.on_touch", "Component Id: %i", component_id);
-          ESP_LOGD("nextion.on_touch", "Event type: %s", touch_event ? "Press" : "Release");
+    id: haspone_display
+    uart_id: haspone_serial
 
-# Nextion backlight control
-number:
+# Keep the original node, group, and availability topic for the existing blueprints.
+mqtt:
+  broker: !secret haspone_mqtt_broker
+  port: 1883
+  username: !secret haspone_mqtt_user
+  password: !secret haspone_mqtt_password
+  discovery: false
+  discover_ip: false
+  log_topic: null
+  birth_message:
+    topic: hasp/${device_name}/status
+    payload: 'ON'
+    qos: 1
+    retain: true
+  will_message:
+    topic: hasp/${device_name}/status
+    payload: 'OFF'
+    qos: 1
+    retain: true
+  shutdown_message:
+    topic: hasp/${device_name}/status
+    payload: 'OFF'
+    qos: 1
+    retain: true
+
+haspone_mqtt:
+  id: haspone_legacy
+  nextion_id: haspone_display
+  uart_id: haspone_serial
+  tft_id: haspone_update
+  power_switch: haspone_panel_power
+  node: ${device_name}
+  group: plates
+  discovery_prefix: homeassistant
+  last_page: 11
+
+# Optional Nextion serial speed selector. Changing the speed requires auto baud and an awake, idle panel.
+select:
   - platform: template
-    id: number_brightness
-    name: "${friendly_name} Nextion Brightness"
-    min_value: 0
-    max_value: 100
-    step: 1
-    initial_value: 100
-    optimistic: true
+    id: haspone_panel_speed
+    name: Nextion Serial Speed
+    entity_category: config
+    options:
+      - "2400"
+      - "4800"
+      - "9600"
+      - "19200"
+      - "31250"
+      - "38400"
+      - "57600"
+      - "115200"
+      - "230400"
+      - "250000"
+      - "256000"
+      - "512000"
+      - "921600"
+    update_interval: 2s
+    lambda: return std::to_string(id(haspone_serial).get_baud_rate());
     set_action:
-      - lambda: id(display_nextion)->set_backlight_brightness(x/100);
+      - lambda: |-
+          if (!id(haspone_serial).uses_auto_baud() || id(haspone_update).is_busy() ||
+              !id(haspone_display).is_setup() || id(haspone_display).is_sleeping() ||
+              id(haspone_display).queue_size() != 0) {
+            ESP_LOGW("haspone", "Changing speed requires auto baud and an awake, idle panel");
+            return;
+          }
+          const auto rate = strtoul(x.c_str(), nullptr, 10);
+          if (id(haspone_serial).change_panel_baud_rate(rate))
+            id(haspone_panel_speed).publish_state(x);
