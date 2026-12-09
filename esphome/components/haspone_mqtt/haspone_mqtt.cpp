@@ -18,6 +18,7 @@ static constexpr uint32_t BAUD_PREFERENCE = 0x48535042;
 static constexpr size_t MAX_QUEUE = 128;
 static constexpr size_t MAX_COMMAND_BYTES = 512;
 static constexpr size_t MAX_QUEUED_BYTES = 12288;
+static constexpr uint32_t OFFLINE_RETRY_MS = 1000;
 
 static bool read_unsigned(const std::string &text, uint32_t &value) {
   if (text.empty())
@@ -90,6 +91,15 @@ void HASPoneMQTT::setup() {
     if (state == "online")
       this->publish_discovery_();
   });
+  // Keep old YAML working while reserving the legacy status topic for the panel-ready announcement.
+  if (this->take_over_legacy_birth_)
+    mqtt::global_mqtt_client->disable_birth_message();
+  // Register after the command subscriptions. Receiving OFF proves the broker has
+  // processed those subscriptions and put the legacy offline state on the wire.
+  mqtt::global_mqtt_client->subscribe(this->root_ + "/status", [this](const std::string &, const std::string &state) {
+    if (this->availability_ == Availability::WAIT_FOR_OFFLINE && state == "OFF")
+      this->availability_ = Availability::WAIT_FOR_PANEL;
+  }, 1);
   if (this->motion_ != nullptr) {
     this->motion_->add_on_state_callback([this](bool active) { this->publish_("/motion/state", active ? "ON" : "OFF", true); });
   }
@@ -219,7 +229,7 @@ void HASPoneMQTT::command_(const std::string &suffix, const std::string &payload
 }
 
 void HASPoneMQTT::next_command_() {
-  if (this->queue_.empty() || !this->display_->is_setup())
+  if (!this->display_->is_setup())
     return;
   if (this->next_send_ != 0 && int32_t(millis() - this->next_send_) < 0)
     return;
@@ -231,6 +241,8 @@ void HASPoneMQTT::next_command_() {
       return;
     this->pending_reply_.clear();
   }
+  if (this->queue_.empty())
+    return;
 
   const auto &command = this->queue_.front();
   std::string_view remaining(command.wire);
@@ -423,8 +435,8 @@ void HASPoneMQTT::coordinates_() {
   });
 }
 
-void HASPoneMQTT::publish_(const std::string &suffix, const std::string &value, bool retain) const {
-  mqtt::global_mqtt_client->publish(this->root_ + suffix, value, retain ? 1 : 0, retain);
+bool HASPoneMQTT::publish_(const std::string &suffix, const std::string &value, bool retain) const {
+  return mqtt::global_mqtt_client->publish(this->root_ + suffix, value, retain ? 1 : 0, retain);
 }
 
 void HASPoneMQTT::publish_state_(const std::string &event, const std::string &value, bool numeric) const {
@@ -437,8 +449,8 @@ void HASPoneMQTT::publish_state_(const std::string &event, const std::string &va
   });
 }
 
-void HASPoneMQTT::publish_status_() const {
-  mqtt_json(this->root_ + "/sensor", [&](JsonObject json) {
+bool HASPoneMQTT::publish_status_() const {
+  return mqtt_json(this->root_ + "/sensor", [&](JsonObject json) {
     json["haspName"] = this->node_;
     json["haspClientID"] = this->legacy_id_;
     json["haspManufacturer"] = "HASwitchPlate";
@@ -459,9 +471,9 @@ void HASPoneMQTT::publish_status_() const {
   }, true);
 }
 
-void HASPoneMQTT::publish_backlight_() const {
-  this->publish_("/light/state", this->backlight_on_ ? "ON" : "OFF", true);
-  this->publish_("/brightness/state", std::to_string(this->brightness_), true);
+bool HASPoneMQTT::publish_backlight_() const {
+  const bool state_sent = this->publish_("/light/state", this->backlight_on_ ? "ON" : "OFF", true);
+  return this->publish_("/brightness/state", std::to_string(this->brightness_), true) && state_sent;
 }
 
 void HASPoneMQTT::publish_discovery_() {
@@ -555,27 +567,52 @@ bool HASPoneMQTT::publish_discovery_step_(uint8_t step) const {
   return true;
 }
 
-void HASPoneMQTT::loop() {
-  const bool online = mqtt::global_mqtt_client->is_connected();
-  if (online && !this->was_online_) {
-    this->publish_discovery_();
-    this->publish_backlight_();
-    this->publish_status_();
-    this->publish_("/state/json", "{\"event_type\":\"hasp_device\",\"event\":\"online\"}");
-    this->last_status_ = millis();
-  }
-  this->was_online_ = online;
-  if (!this->power_->state || !this->uart_->is_connected()) {
-    this->frame_size_ = 0;
-    this->frame_end_ = 0;
+void HASPoneMQTT::update_availability_(bool panel_ready) {
+  if (!mqtt::global_mqtt_client->is_connected()) {
+    this->availability_ = Availability::DISCONNECTED;
     return;
   }
-  if (!this->tft_->is_busy())
-    this->next_command_();
-  if (online && millis() - this->last_status_ >= 300000) {
+  if (this->availability_ == Availability::DISCONNECTED) {
+    this->publish_discovery_();
+    this->availability_ = Availability::ANNOUNCE_OFFLINE;
+  }
+  if (this->availability_ == Availability::ANNOUNCE_OFFLINE ||
+      (this->availability_ == Availability::WAIT_FOR_OFFLINE && millis() - this->offline_sent_at_ >= OFFLINE_RETRY_MS)) {
+    // ON-to-ON does not refresh a blueprint. Force an edge even when the
+    // previous connection left a retained ON behind (for example after a reset).
+    if (this->publish_("/status", "OFF", true)) {
+      this->availability_ = Availability::WAIT_FOR_OFFLINE;
+      this->offline_sent_at_ = millis();
+    }
+  }
+  // sendme can leave an entry in the stock queue until its ACK timeout even
+  // after the page reply. The bridge only needs its startup commands dispatched.
+  if (this->availability_ == Availability::WAIT_FOR_PANEL && panel_ready && this->discovery_step_ >= 9 &&
+      this->queue_.empty() && this->pending_reply_.empty()) {
+    if (this->publish_backlight_() && this->publish_status_() && this->publish_("/status", "ON", true))
+      this->availability_ = Availability::ANNOUNCE_ONLINE_EVENT;
+  }
+  if (this->availability_ == Availability::ANNOUNCE_ONLINE_EVENT &&
+      this->publish_("/state/json", "{\"event_type\":\"hasp_device\",\"event\":\"online\"}")) {
+    this->availability_ = Availability::ONLINE;
+    this->last_status_ = millis();
+  }
+  if (this->availability_ == Availability::ONLINE && millis() - this->last_status_ >= 300000) {
     this->last_status_ = millis();
     this->publish_status_();
   }
+}
+
+void HASPoneMQTT::loop() {
+  const bool panel_connected = this->power_->state && this->uart_->is_connected();
+  const bool panel_idle = panel_connected && !this->tft_->is_busy();
+  if (!panel_connected) {
+    this->frame_size_ = 0;
+    this->frame_end_ = 0;
+  } else if (panel_idle) {
+    this->next_command_();
+  }
+  this->update_availability_(panel_idle && this->display_->is_setup());
 }
 
 }  // namespace esphome::haspone_mqtt

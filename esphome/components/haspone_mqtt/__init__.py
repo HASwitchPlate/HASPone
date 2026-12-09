@@ -6,7 +6,8 @@ from esphome.components.haspone_tft import HASPoneTFT
 from esphome.components.haspone_uart import HASPoneUART
 from esphome.components.nextion import Nextion
 import esphome.config_validation as cv
-from esphome.const import CONF_ID
+from esphome.const import CONF_BIRTH_MESSAGE, CONF_ID, CONF_TOPIC
+from esphome.core import CORE
 import esphome.final_validate as fv
 
 AUTO_LOAD = ["binary_sensor", "json", "output"]
@@ -67,6 +68,9 @@ async def to_code(config):
     cg.add(var.set_power(await cg.get_variable(config["power_switch"])))
     cg.add(var.set_names(config["node"], config["group"], config["discovery_prefix"]))
     cg.add(var.set_last_page(config["last_page"]))
+    birth = CORE.config["mqtt"].get(CONF_BIRTH_MESSAGE)
+    if birth is not None and birth[CONF_TOPIC] == f'hasp/{config["node"]}/status':
+        cg.add(var.take_over_legacy_birth())
     if "motion_sensor_id" in config:
         cg.add(var.set_motion(await cg.get_variable(config["motion_sensor_id"])))
     if "beeper_output_id" in config:

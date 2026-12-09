@@ -28,6 +28,7 @@ class HASPoneMQTT final : public Component {
   }
   void set_names(const char *node, const char *group, const char *discovery_prefix);
   void set_last_page(uint8_t last_page) { this->last_page_ = last_page; }
+  void take_over_legacy_birth() { this->take_over_legacy_birth_ = true; }
 
   void setup() override;
   void loop() override;
@@ -59,6 +60,15 @@ class HASPoneMQTT final : public Component {
     uint32_t active;
   };
 
+  enum class Availability : uint8_t {
+    DISCONNECTED,
+    ANNOUNCE_OFFLINE,
+    WAIT_FOR_OFFLINE,
+    WAIT_FOR_PANEL,
+    ANNOUNCE_ONLINE_EVENT,
+    ONLINE,
+  };
+
   void enqueue_(std::string wire, std::string reply = {}, uint32_t change_baud = 0, bool delayed_reboot = false);
   void enqueue_batch_(const std::string &payload);
   void queue_command_(Command command);
@@ -71,12 +81,13 @@ class HASPoneMQTT final : public Component {
   void coordinates_();
   void beep_command_(const std::string &payload);
   void beep_(uint32_t on, uint32_t off, uint32_t repeats);
-  void publish_(const std::string &suffix, const std::string &value, bool retain = false) const;
+  bool publish_(const std::string &suffix, const std::string &value, bool retain = false) const;
   void publish_state_(const std::string &event, const std::string &value, bool numeric) const;
   void publish_discovery_();
   bool publish_discovery_step_(uint8_t step) const;
-  void publish_status_() const;
-  void publish_backlight_() const;
+  bool publish_status_() const;
+  bool publish_backlight_() const;
+  void update_availability_(bool panel_ready);
 
   haspone_uart::HASPoneUART *uart_{nullptr};
   nextion::Nextion *display_{nullptr};
@@ -104,6 +115,7 @@ class HASPoneMQTT final : public Component {
   bool reply_observed_{false};
   uint32_t query_sent_at_{0};
   uint32_t next_send_{0};
+  uint32_t offline_sent_at_{0};
   uint32_t last_status_{0};
   uint8_t last_page_{11};
   uint8_t discovery_step_{0};
@@ -111,7 +123,8 @@ class HASPoneMQTT final : public Component {
   uint32_t lcd_version_{0};
   bool backlight_on_{true};
   bool ignore_touch_when_off_{false};
-  bool was_online_{false};
+  Availability availability_{Availability::DISCONNECTED};
+  bool take_over_legacy_birth_{false};
   bool keypress_beep_{false};
 };
 
